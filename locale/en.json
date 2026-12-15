@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Cost steward",
+    "description": "Chooses reasoning effort from the task; asks for delivery depth when unclear; trims avoidable tool calls."
+  }
+}

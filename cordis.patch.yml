@@ -1,0 +1,9 @@
+- insert:
+    - id: cost-steward
+      name: dsh-cost-steward
+      config:
+        enabled: true
+        autoReasoning: true
+        provider: deepseek-account
+        model: deepseek-flash
+        defaultEffort: low
