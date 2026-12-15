@@ -31,9 +31,9 @@ config:
 ## 版本与更新
 
 - 源码在 `D:\dsh-plugins\dsh-cost-steward`，远端是 GitHub `ymkdr/dsh-cost-steward`。
-- 每次发布：修改 `package.json` 的 `version` 与 `CHANGELOG.md`，提交；推荐执行 `git tag vX.Y.Z` 后 `git push origin main --tags` 并创建 GitHub Release。
+- 每次发布：修改 `package.json` 的 `version` 与 `CHANGELOG.md`，提交；执行 `git tag vX.Y.Z` 后 `git push origin main --tags`，`release.yml` 会创建 GitHub Release。
 - DSH 不会因为 `git push` 自动重拉插件；更新后需在插件管理器中重新安装/更新 `github:ymkdr/dsh-cost-steward`。
-- 本地可运行 `node test.mjs` 做分类与选档的 mock 测试。
+- `.github/workflows/test.yml` 在每次 push 时运行 `node test.mjs`；本地也可直接运行。
 
 ## 注意
 
