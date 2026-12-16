@@ -67,5 +67,27 @@ const audit = readFileSync(join(t.dir, 'audit.jsonl'), 'utf8').trim().split('\n'
 assert.ok(audit.some(x => x.event === 'auto' && x.target === 'high'));
 mkdirSync(join(t.dir, 'nested'), {recursive:true});
 
+// 6. An omitted effort (DSH Auto) re-enables task-based selection.
+const a = setup(undefined);
+a.send('普通消息');
+assert.equal(a.selects.at(-1).reasoningEffort, 'low');
+
+// 7. The client module registers the Auto action in the official model-menu options slot.
+const loaded = [];
+globalThis.window = { __ModuleLoader__: { load(def) { loaded.push(def); } } };
+await import('./client.js');
+assert.equal(loaded.length, 1);
+assert.equal(loaded[0].id, 'dsh-cost-steward');
+const fakeReact = { createElement() {}, useState() {} };
+const plugin = loaded[0].factory((name) => name === 'react' ? fakeReact : {});
+let reg;
+const dirStub = { store: {} };
+plugin.apply({ slots: { inject(name, cb) { return cb(); }, register(opts, Component) { reg = { opts, Component }; return () => {}; } }, modelDirectories: { directoryFor() { return dirStub; } } });
+assert.equal(reg.opts.name, 'conversation.input.model.options');
+assert.equal(reg.opts.id, 'cost-steward-auto');
+const face = reg.opts.inject('session-x');
+assert.equal(face.directory, dirStub);
+assert.equal(face.hooks.model, dirStub.store);
+
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.2 tests passed');
+console.log('cost-steward v0.3 tests passed');

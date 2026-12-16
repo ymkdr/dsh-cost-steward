@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 — 2026-12-16
+
+- Add an **自动选档** action to the model menu via the official `conversation.input.model.options` slot.
+- Selecting it clears manual lock (Auto/omitted effort); the next user message resumes task-based selection.
+- Document that DSH's effort submenu has no insertion point, so Auto is a row in the same menu rather than a fourth effort button.
+
 ## 0.2.0 — 2026-12-16
 
 - Respect manual reasoning selection as a per-session lock; unlock with `恢复自动选档`.
