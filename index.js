@@ -1,13 +1,17 @@
-// Cost steward: a small, low-risk DSH Host plugin.
-// It adds a short delivery/verification policy and chooses a reasoning effort
-// for the next step from the user's message. It never blocks tools or spending.
+// Cost steward: a small DSH Host plugin with task-aware reasoning effort.
+// v0.2.0: no auto off (DSH hides it for DeepSeek Account), respects manual
+// effort changes as a per-session lock, and writes a local audit log.
+
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 export const inject = ['systemPrompt'];
 
 const POLICY = [
   '## 省流管家规则',
-  '- 用户只给图片、附件或一句很短的请求，而没有说明输出形式和详细程度时，先调用 ask_user_question 问清楚，不要直接开始写文档。给出这些选项：1）只要最终答案；2）答案 + 简要解析；3）完整解答 + 详细解析（文字）；4）完整解答 + 详细解析 + Word 文档。选完再开始。',
-  '- 用户已经明确说明输出形式和详细程度时，照做，不要重复询问。用户跳过选项时，在聊天里给“答案 + 简要解析”，不要生成 Word，不要渲染页面。',
+  '- 只有用户给了图片或附件却没说明想要什么输出，或只含糊说“把这份做成答案/写一份文档”而可能产出整份大文档时，才先调用 ask_user_question 确认深度（只要答案 / 答案+简要解析 / 完整解答+详细解析 / 完整解答+详细解析+Word 文档）。普通文字问题、概念解释、公式问答和简短翻译直接回答，不要为了短问题停一轮询问。',
+  '- 用户已经明确说明输出形式和详细程度时照做，不要重复询问。用户跳过选项时，在聊天里给“答案 + 简要解析”，不要生成 Word，不要渲染页面。',
   '- 在保证答案质量的前提下避免重复劳动：不要重复读取同一文件或图片，不要重复渲染同一页，不要为已经足够好的答案反复自检。完成后立即给最终答复。',
 ].join('\n');
 
@@ -19,18 +23,24 @@ const DEFAULTS = {
   defaultEffort: 'low',
 };
 
-const SIMPLE_TASK = /翻译|润色|改写|校对|排版|格式转换|转成|提取文字|OCR|整理成.*(表格|文字)|重命名/i;
-const NEEDS_REASONING = /解释|解析|分析|证明|推导|为什么|原理|步骤|算法|代码|调试|排查|方案|设计/i;
 const HARD_TASK = /证明|推导|复杂度|性能分析|根因|排查|复现|调试|debug|架构|重构|设计方案|算法设计|深入分析/i;
 const RETRY_HINT = /还是(不对|不行|错)|结果不对|没解决|重做|重新(做|算|来)|再(检查|想想)/i;
+const UNLOCK_TEXT = /恢复自动选档|解锁自动选档|解锁推理(强度|档位)|cost-steward\s+auto/i;
+const LOCK_TEXT = /锁定(当前)?(推理强度|推理档位|档位)|固定(推理强度|推理档位)|cost-steward\s+lock/i;
 
-function classify(text, imageCount) {
-  const s = text.trim();
-  if (imageCount > 0 && s.length < 20) return 'low';
-  if (RETRY_HINT.test(s)) return 'high';
-  if (SIMPLE_TASK.test(s) && !NEEDS_REASONING.test(s) && s.length < 300) return 'off';
-  if (HARD_TASK.test(s)) return 'high';
-  return null; // use configured default
+function classify(text, defaultEffort) {
+  const s = (text || '').trim();
+  if (RETRY_HINT.test(s)) return { effort: 'high', reason: 'retry' };
+  if (HARD_TASK.test(s)) return { effort: 'high', reason: 'hard' };
+  return { effort: defaultEffort === 'max' ? 'max' : 'low', reason: 'default' };
+}
+
+function loadState(file) {
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed?.version === 1 && parsed.sessions && typeof parsed.sessions === 'object') return parsed;
+  } catch { /* first run */ }
+  return { version: 1, sessions: {} };
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -39,6 +49,24 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.systemPrompt.section({ name: 'cost-steward:policy', order: 9500, text: POLICY });
   if (cfg.autoReasoning === false) return;
+
+  const stateDir = cfg.stateDir || join(homedir(), '.dsh', 'cost-steward');
+  const stateFile = join(stateDir, 'state.json');
+  const auditFile = join(stateDir, 'audit.jsonl');
+  let state = loadState(stateFile);
+
+  const save = () => {
+    try {
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(stateFile, JSON.stringify(state), 'utf8');
+    } catch { /* state is optional; never break a turn */ }
+  };
+  const audit = (entry) => {
+    try {
+      mkdirSync(stateDir, { recursive: true });
+      appendFileSync(auditFile, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+    } catch { /* audit is optional */ }
+  };
 
   const seen = new Map(); // agent -> last user message id we handled
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
@@ -51,14 +79,72 @@ export function apply(ctx, rawConfig = {}) {
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
         .map(block => block.text)
         .join('\n');
-      const imageCount = content.filter(block => block?.type === 'image' || block?.type === 'image_url' || block?.type === 'input_image').length;
-      const picked = classify(text, imageCount);
-      const effort = picked ?? cfg.defaultEffort;
       const current = agent.model?.current?.();
       if (!current || current.provider !== cfg.provider || current.model !== cfg.model) return;
-      if (!['off', 'low', 'high'].includes(effort)) return;
-      if (current.reasoningEffort === effort) return;
-      agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: effort });
+      if (current.reasoningEffort !== undefined && !['off', 'low', 'high', 'max'].includes(current.reasoningEffort)) return;
+
+      const sid = String(agent.session?.id ?? 'unknown');
+      let st = state.sessions[sid];
+      if (!st) st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
+      const cur = current.reasoningEffort ?? null;
+      const base = { sessionId: sid, messageId: message.id, from: cur };
+
+      // Omitted effort is DSH's Auto: let automatic selection take over again.
+      if (cur === null) {
+        st.locked = false;
+        st.lastAutoEffort = null;
+        audit({ ...base, event: 'auto-mode' });
+      }
+
+      if (UNLOCK_TEXT.test(text)) {
+        st.locked = false;
+        st.lastAutoEffort = cur;
+        st.updatedAt = Date.now();
+        audit({ ...base, event: 'unlock-command' });
+      } else if (LOCK_TEXT.test(text)) {
+        st.locked = true;
+        st.lastAutoEffort = null;
+        st.updatedAt = Date.now();
+        audit({ ...base, event: 'lock-command' });
+        save();
+        return;
+      }
+
+      if (!st.locked && st.lastAutoEffort && cur !== st.lastAutoEffort) {
+        st.locked = true;
+        st.lastAutoEffort = null;
+        st.updatedAt = Date.now();
+        audit({ ...base, event: 'manual-change', note: 'manual effort override; session locked' });
+        save();
+        return;
+      }
+      if (!st.locked && !st.lastAutoEffort && cur && cur !== cfg.defaultEffort) {
+        st.locked = true;
+        st.updatedAt = Date.now();
+        audit({ ...base, event: 'manual-initial', note: 'session starts with a non-default effort; locked' });
+        save();
+        return;
+      }
+      if (st.locked) {
+        audit({ ...base, event: 'skip-locked' });
+        return;
+      }
+
+      const picked = classify(text, cfg.defaultEffort);
+      const effort = picked.effort;
+      if (!['low', 'high', 'max'].includes(effort)) return;
+      if (cur !== effort) {
+        try {
+          agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: effort });
+        } catch {
+          audit({ ...base, event: 'select-failed', target: effort });
+          return;
+        }
+      }
+      st.lastAutoEffort = effort;
+      st.updatedAt = Date.now();
+      audit({ ...base, event: 'auto', target: effort, reason: picked.reason, changed: cur !== effort });
+      save();
     } catch {
       // A selection problem must never break the user's turn. Leave the
       // existing model selection untouched and let the normal path continue.

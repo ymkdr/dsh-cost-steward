@@ -1,20 +1,71 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { apply } from './index.js';
-function setup(current, effort) {
-  const handlers = {}; const sections = []; const selects = []; let state = current;
+
+const dirs = [];
+function setup(current, options = {}) {
+  const dir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'cost-steward-test-'));
+  if (!options.stateDir) dirs.push(dir);
+  const handlers = {}; const sections = []; const selects = []; let effort = current;
   const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; } };
-  apply(ctx, {});
-  const agent = { model: { current: () => ({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: state }), select: s => { state = s.reasoningEffort; selects.push(s); } } };
-  let n=0; const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
-  return { sections, selects, send, agent };
+  apply(ctx, { stateDir: dir });
+  const sessionId = options.sessionId ?? 'test-session';
+  const provider = options.provider ?? 'deepseek-account'; const model = options.model ?? 'deepseek-flash';
+  const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } } };
+  let n = 0;
+  const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
+  return { sections, selects, send, dir, setEffort: v => { effort = v; }, getEffort: () => effort };
 }
-let t = setup('low');
-t.send('翻译这段话'); assert.equal(t.selects.at(-1).reasoningEffort, 'off');
-t.send('请证明这个定理'); assert.equal(t.selects.at(-1).reasoningEffort, 'high');
-t.send('帮我写一份试卷答案'); assert.equal(t.selects.at(-1).reasoningEffort, 'low');
-t.send('', [{type:'image'}]); assert.equal(t.selects.length, 3);
-t.send('还是不对，再检查一下'); assert.equal(t.selects.at(-1).reasoningEffort, 'high');
-let u = setup('low'); u.send('解释一下这段代码'); assert.equal(u.selects.length, 0);
-let v = setup('low'); v.agent.model.current = () => ({provider:'other', model:'x'}); v.send('证明这个定理'); assert.equal(v.selects.length, 0);
-assert.ok(t.sections.some(s => s.text.includes('ask_user_question') && s.order === 9500));
-console.log('classify + selection mock tests passed');
+
+// 1. Auto effort: low by default, high for hard tasks, never off/max.
+const t = setup('low');
+t.send('翻译这段话');
+assert.equal(t.selects.length, 0, 'low default is already active');
+t.send('请严格证明这个定理');
+assert.equal(t.selects.at(-1).reasoningEffort, 'high');
+t.send('翻译这段话');
+assert.equal(t.selects.at(-1).reasoningEffort, 'low', 'simple tasks now fall to low, not off');
+t.send('还是不对，再检查一下');
+assert.equal(t.selects.at(-1).reasoningEffort, 'high');
+t.send('', [{type:'image'}]);
+assert.equal(t.selects.at(-1).reasoningEffort, 'low');
+assert.ok(!t.selects.some(s => s.reasoningEffort === 'off' || s.reasoningEffort === 'max'));
+assert.ok(t.sections.some(s => s.order === 9500 && s.text.includes('普通文字问题')));
+
+// 2. A manual UI selection locks the session; an explicit phrase unlocks it.
+const m = setup('low');
+m.send('翻译这段话'); // state now says the plugin chose low
+m.setEffort('high'); // simulate user choosing high in the UI
+m.send('今天天气怎么样');
+assert.equal(m.selects.length, 0, 'the plugin must not overwrite the manual selection');
+assert.equal(m.getEffort(), 'high');
+m.send('请严格证明这个定理');
+assert.equal(m.selects.length, 0, 'a locked session stays locked');
+m.send('恢复自动选档');
+assert.equal(m.selects.at(-1).reasoningEffort, 'low', 'unlock command restores auto');
+m.send('请严格证明这个定理');
+assert.equal(m.selects.at(-1).reasoningEffort, 'high');
+
+// 3. An explicit non-default initial effort is treated as a manual lock.
+const i = setup('high');
+i.send('帮我写一份总结');
+assert.equal(i.selects.length, 0);
+i.send('请严格证明这个定理');
+assert.equal(i.selects.length, 0);
+
+// 4. Other providers are untouched.
+const o = setup('low', { provider: 'other', model: 'x' });
+o.send('请严格证明这个定理');
+assert.equal(o.selects.length, 0);
+
+// 5. State and audit files were actually written.
+const st = JSON.parse(readFileSync(join(t.dir, 'state.json'), 'utf8'));
+assert.equal(st.sessions['test-session'].lastAutoEffort, 'low');
+const audit = readFileSync(join(t.dir, 'audit.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+assert.ok(audit.some(x => x.event === 'auto' && x.target === 'high'));
+mkdirSync(join(t.dir, 'nested'), {recursive:true});
+
+for (const d of dirs) rmSync(d, {recursive:true, force:true});
+console.log('cost-steward v0.2 tests passed');
