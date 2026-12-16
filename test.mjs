@@ -81,7 +81,7 @@ assert.equal(loaded[0].id, 'dsh-cost-steward');
 const fakeReact = { createElement() {}, useState() {} };
 const plugin = loaded[0].factory((name) => name === 'react' ? fakeReact : {});
 let reg;
-const dirStub = { store: {} };
+const dirStub = { store: { subscribe(fn) { return () => {}; }, getSnapshot() { return { current: null, pending: null }; } } };
 plugin.apply({ slots: { inject(name, cb) { return cb(); }, register(opts, Component) { reg = { opts, Component }; return () => {}; } }, modelDirectories: { directoryFor() { return dirStub; } } });
 assert.equal(reg.opts.name, 'conversation.input.model.options');
 assert.equal(reg.opts.id, 'cost-steward-auto');
@@ -90,4 +90,4 @@ assert.equal(face.directory, dirStub);
 assert.equal(face.hooks.model, dirStub.store);
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.3 tests passed');
+console.log('cost-steward v0.3.1 tests passed');

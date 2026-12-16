@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 — 2026-12-16
+
+- Show explicit Auto state in the model menu: `✓ 自动选档 · 已启用` versus `未启用`.
+- Keep the menu open after enabling Auto so the changed state is visible immediately.
+- Track per-session UI state from menu selections and persist it in localStorage.
+
 ## 0.3.0 — 2026-12-16
 
 - Add an **自动选档** action to the model menu via the official `conversation.input.model.options` slot.

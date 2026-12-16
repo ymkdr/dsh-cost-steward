@@ -1,18 +1,67 @@
-// Cost steward client UI: add an "auto effort" action to the model menu.
-// DSH exposes no slot inside the three effort rows; this uses the official
-// conversation.input.model.options slot rendered under Model / Reasoning effort.
+// Cost steward client UI: add an "auto effort" action to the model menu,
+// with a visible enabled / disabled state.
 window.__ModuleLoader__.load({
   id: 'dsh-cost-steward',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
 
+    // The UI state mirrors what the user did in the menu. Host-side text
+    // commands can still change the lock; the menu re-syncs after a manual
+    // effort selection. New sessions start in automatic mode.
+    const autoBySession = new Map();
+    const autoSubscribers = new Map();
+    const watchedDirectories = new WeakSet();
+
+    const storageKey = sessionId => 'dsh-cost-steward:auto:' + sessionId;
+
+    function readAuto(sessionId) {
+      if (autoBySession.has(sessionId)) return autoBySession.get(sessionId);
+      let value = true;
+      try {
+        const raw = window.localStorage.getItem(storageKey(sessionId));
+        if (raw === '0') value = false;
+      } catch { /* localStorage can be unavailable */ }
+      autoBySession.set(sessionId, value);
+      return value;
+    }
+
+    function setAuto(sessionId, value) {
+      if (readAuto(sessionId) === value) return;
+      autoBySession.set(sessionId, value);
+      try { window.localStorage.setItem(storageKey(sessionId), value ? '1' : '0'); } catch { /* optional */ }
+      const subscribers = autoSubscribers.get(sessionId);
+      if (subscribers) for (const fn of subscribers) fn();
+    }
+
+    function subscribeAuto(sessionId, fn) {
+      let subscribers = autoSubscribers.get(sessionId);
+      if (!subscribers) { subscribers = new Set(); autoSubscribers.set(sessionId, subscribers); }
+      subscribers.add(fn);
+      return () => { subscribers.delete(fn); };
+    }
+
+    function watchDirectory(sessionId, directory) {
+      if (watchedDirectories.has(directory)) return;
+      watchedDirectories.add(directory);
+      directory.store.subscribe(() => {
+        const pending = directory.store.getSnapshot()?.pending;
+        if (!pending) return;
+        // Selecting an explicit effort in the normal menu means the user
+        // wants a manual level. Selecting with omitted effort is Auto.
+        setAuto(sessionId, pending.reasoningEffort === undefined);
+      });
+    }
+
     function AutoEffortOption(props) {
-      const { locked, dismiss, reportFailure, directory, useModel } = props;
+      const { locked, reportFailure, directory, useModel, sessionId } = props;
       const current = useModel(snapshot => snapshot.current);
       const disabled = locked === true || directory == null || !current;
       const [busy, setBusy] = React.useState(false);
       const [hover, setHover] = React.useState(false);
+      const [autoOn, setAutoOn] = React.useState(() => readAuto(sessionId));
+
+      React.useEffect(() => subscribeAuto(sessionId, () => setAutoOn(readAuto(sessionId))), [sessionId]);
 
       const activate = async () => {
         if (busy || disabled) return;
@@ -24,10 +73,10 @@ window.__ModuleLoader__.load({
           const result = await directory.select({ provider: current.provider, model: current.model });
           if (result === undefined) return;
           if (result.ok) {
-            dismiss();
-            return;
+            setAuto(sessionId, true);
+            return; // keep the menu open so the enabled state is visible
           }
-          reportFailure(`${result.error.code}: ${result.error.message}`);
+          reportFailure(result.error.code + ': ' + result.error.message);
         } catch (error) {
           reportFailure(String(error?.message ?? error));
         } finally {
@@ -44,6 +93,8 @@ window.__ModuleLoader__.load({
         fontSize: '13px', lineHeight: '20px', fontFamily: 'inherit', textAlign: 'left',
         cursor: disabled || busy ? 'default' : 'pointer',
       };
+      const label = autoOn ? '✓ 自动选档' : '自动选档';
+      const value = busy ? '处理中…' : autoOn ? '已启用 · 下一条消息按任务选' : '未启用 · 点击启用';
       return h('button', {
         type: 'button',
         role: 'menuitem',
@@ -51,11 +102,12 @@ window.__ModuleLoader__.load({
         onClick: activate,
         onMouseEnter: () => setHover(true),
         onMouseLeave: () => setHover(false),
-        title: '由省流管家按任务选择下一轮的推理强度',
+        title: autoOn ? '自动选档已启用：由省流管家按任务选择下一轮的推理强度' : '自动选档未启用：点击后由省流管家按任务选择推理强度',
+        'aria-label': label + '，' + value,
         style: buttonStyle,
       },
-        h('span', { style: { flex: '0 0 auto', whiteSpace: 'nowrap' } }, '自动选档'),
-        h('span', { style: { flex: '1 1 auto', minWidth: 0, textAlign: 'right', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, busy ? '处理中…' : '由省流管家按任务决定'));
+        h('span', { style: { flex: '0 0 auto', whiteSpace: 'nowrap', fontWeight: autoOn ? 600 : 400 } }, label),
+        h('span', { style: { flex: '1 1 auto', minWidth: 0, textAlign: 'right', fontSize: '11px', color: autoOn ? 'var(--dsw-alias-state-business-primary, var(--dsw-alias-label-primary))' : 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, value));
     }
 
     return {
@@ -67,7 +119,8 @@ window.__ModuleLoader__.load({
           order: 100,
           inject: (sessionId) => {
             const directory = ctx.modelDirectories.directoryFor(sessionId);
-            return { directory, hooks: { model: directory.store } };
+            watchDirectory(sessionId, directory);
+            return { sessionId, directory, hooks: { model: directory.store } };
           },
         }, AutoEffortOption));
       },
