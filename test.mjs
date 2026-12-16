@@ -16,7 +16,7 @@ function setup(current, options = {}) {
   const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } } };
   let n = 0;
   const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
-  return { sections, selects, send, dir, command, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
+  return { sections, selects, send, dir, command, handlers, agent, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
 }
 
 // 1. Auto effort: low by default, high for hard tasks, never off/max.
@@ -88,7 +88,31 @@ assert.equal(sw.getEffort(), undefined);
 sw.send('请严格证明这个定理');
 assert.equal(sw.getEffort(), 'high');
 
-// 8. The client module registers the Auto action in the official model-menu options slot.
+// 8. Runtime signals: two distinct failed tool calls escalate an auto session to high.
+const rf = setup('low');
+rf.send('继续做下一个 CU');
+const fail = (c, id) => c.handlers['tools/result']({ agent: c.agent, rootCallId: id, callId: id, name: 'run_code' }, { isError: true });
+fail(rf, 'call-1');
+assert.equal(rf.getEffort(), 'low', 'one failed tool call is not enough');
+fail(rf, 'call-1');
+assert.equal(rf.getEffort(), 'low', 'the same root failure does not count twice');
+fail(rf, 'call-2');
+assert.equal(rf.getEffort(), 'high', 'two distinct failures escalate to high');
+rf.send('继续下一步');
+assert.equal(rf.getEffort(), 'low', 'the next user message resets to normal classification');
+
+// 9. A long auto turn escalates after 16 steps; next user message resets.
+const rs = setup('low');
+rs.send('继续做');
+const next = async () => ({ kind: 'enter', messages: [] });
+await rs.handlers['agent/pre-step']({ agent: rs.agent, step: 15 }, next);
+assert.equal(rs.getEffort(), 'low');
+await rs.handlers['agent/pre-step']({ agent: rs.agent, step: 16 }, next);
+assert.equal(rs.getEffort(), 'high');
+rs.send('继续做');
+assert.equal(rs.getEffort(), 'low');
+
+// 10. The client module registers the Auto action in the official model-menu options slot.
 const loaded = [];
 globalThis.window = { __ModuleLoader__: { load(def) { loaded.push(def); } } };
 await import('./client.js');
@@ -108,4 +132,4 @@ assert.equal(face.hooks.model, dirStub.store);
 assert.equal(typeof face.execute, 'function');
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.3.3 tests passed');
+console.log('cost-steward v0.4.0 tests passed');

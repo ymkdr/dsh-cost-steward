@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — 2026-12-16
+
+- Add runtime escalation signals: two distinct failed tool results in a user turn escalate an unlocked session to high.
+- Escalate an unlocked auto turn to high after step 16; the next user message resets signal state.
+- Thresholds are configurable via `failureThreshold` and `stepThreshold` (0 disables).
+- Add tests for failure de-duplication, step threshold, and next-message reset.
+
 ## 0.3.3 — 2026-12-16
 
 - Fix the toggle command error by declaring the `remote.commands` client service dependency.

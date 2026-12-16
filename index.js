@@ -21,6 +21,8 @@ const DEFAULTS = {
   provider: 'deepseek-account',
   model: 'deepseek-flash',
   defaultEffort: 'low',
+  failureThreshold: 2,
+  stepThreshold: 16,
 };
 
 const HARD_TASK = /证明|推导|复杂度|性能分析|根因|排查|复现|调试|debug|架构|重构|设计方案|算法设计|深入分析/i;
@@ -68,6 +70,26 @@ export function apply(ctx, rawConfig = {}) {
     } catch { /* audit is optional */ }
   };
 
+  const failureThreshold = Number(cfg.failureThreshold) > 0 ? Number(cfg.failureThreshold) : Infinity;
+  const stepThreshold = Number(cfg.stepThreshold) > 0 ? Number(cfg.stepThreshold) : Infinity;
+
+  // Runtime signals: a failed tool call is a cheap, local sign that the task
+  // is not simple. Only escalate in automatic (unlocked) mode; high lasts for
+  // the current turn and the next user message starts from classification again.
+  const escalateToHigh = (agent, st, sid, reason, extra = {}) => {
+    const current = agent?.model?.current?.();
+    if (!current || current.provider !== cfg.provider || current.model !== cfg.model) return false;
+    if (st.locked || current.reasoningEffort === 'high') return false;
+    try {
+      agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: 'high' });
+    } catch { return false; }
+    st.lastAutoEffort = 'high';
+    st.updatedAt = Date.now();
+    audit({ sessionId: sid, event: 'auto-escalate', reason, from: current.reasoningEffort ?? null, target: 'high', ...extra });
+    save();
+    return true;
+  };
+
   const seen = new Map(); // agent -> last user message id we handled
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     try {
@@ -87,6 +109,7 @@ export function apply(ctx, rawConfig = {}) {
       let st = state.sessions[sid];
       if (!st) st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
       const cur = current.reasoningEffort ?? null;
+      st.failedRoots = []; // each user message starts a new failure window
       const base = { sessionId: sid, messageId: message.id, from: cur };
 
       // Omitted effort is DSH's Auto: let automatic selection take over again.
@@ -149,6 +172,41 @@ export function apply(ctx, rawConfig = {}) {
       // A selection problem must never break the user's turn. Leave the
       // existing model selection untouched and let the normal path continue.
     }
+  });
+
+  ctx.on('tools/result', (exec, result) => {
+    try {
+      if (!result?.isError) return;
+      const agent = exec?.agent;
+      const sid = String(agent?.session?.id ?? '');
+      if (!sid) return;
+      const st = state.sessions[sid];
+      if (!st || st.locked) return;
+      const rid = String(exec.rootCallId ?? exec.callId ?? '');
+      if (!rid) return;
+      if (!Array.isArray(st.failedRoots)) st.failedRoots = [];
+      if (st.failedRoots.includes(rid)) return;
+      st.failedRoots.push(rid);
+      if (st.failedRoots.length > 32) st.failedRoots.shift();
+      audit({ sessionId: sid, event: 'tool-failure', callId: rid, tool: exec.name ?? 'unknown', failedRoots: st.failedRoots.length });
+      if (st.failedRoots.length >= failureThreshold) {
+        escalateToHigh(agent, st, sid, 'tool-failures', { failures: st.failedRoots.length });
+      } else {
+        save();
+      }
+    } catch { /* never break tool completion */ }
+  });
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    try {
+      if (Number(payload?.step) >= stepThreshold) {
+        const agent = payload?.agent;
+        const sid = String(agent?.session?.id ?? '');
+        const st = state.sessions[sid];
+        if (st && !st.locked) escalateToHigh(agent, st, sid, 'long-turn', { step: payload.step });
+      }
+    } catch { /* selection is optional */ }
+    return next();
   });
 
   // The client toggle invokes this through ctx.remote.commands.execute; no

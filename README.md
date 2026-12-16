@@ -36,6 +36,17 @@ DSH 的三个推理强度按钮直接由模型目录的 `efforts` 生成，没�
 
 本机当前以本地目录链接方式从 `D:\dsh-plugins\dsh-cost-steward` 安装。
 
+## 运行时自动升档（v0.4.0）
+
+不再只看用户这句话的关键词：同一用户回合内还有两个本地信号会在自动模式下把 `low` 升到 `high`：
+
+- **工具失败**：同一回合有两个不同的 `rootCallId` 的 `tools/result.isError=true` → 升 `high`（同一根调用的嵌套/外层失败只算一次）；
+- **长回合**：`agent/pre-step` 的 `step >= 16` → 升 `high`。
+
+只在未锁定的自动状态下生效，且只影响当前回合；下一条用户消息会重置信号并重新按任务分类。阈值可在 config 里设置：`failureThreshold: 2`、`stepThreshold: 16`；设成 `0` 可关闭该信号。升级/失败计数仍写入 `audit.jsonl`（`tool-failure`、`auto-escalate`）。没有新增模型调用或额外上下文；只是一个本地事件监听的计数。
+
+这些阈值是保守的启发式，不保证升 `high` 能减少总费用，也不替代质量对照。
+
 ## 配置（cordis.patch.yml）
 
 ```yaml
