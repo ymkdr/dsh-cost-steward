@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'modelDirectories', 'remote'],
+      inject: ['slots', 'modelDirectories', 'remote', 'remote.commands'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
           name: 'conversation.input.model.options',

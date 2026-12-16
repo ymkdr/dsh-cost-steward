@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 — 2026-12-16
+
+- Fix the toggle command error by declaring the `remote.commands` client service dependency.
+
 ## 0.3.2 — 2026-12-16
 
 - Toggle the Auto action off by clicking it again: the check mark disappears and the manual default effort is restored.

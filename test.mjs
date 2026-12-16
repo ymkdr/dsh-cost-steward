@@ -96,6 +96,7 @@ assert.equal(loaded.length, 1);
 assert.equal(loaded[0].id, 'dsh-cost-steward');
 const fakeReact = { createElement() {}, useState() {} };
 const plugin = loaded[0].factory((name) => name === 'react' ? fakeReact : {});
+assert.ok(plugin.inject.includes('remote.commands'), 'remote.commands must be declared for ctx.remote.commands');
 let reg;
 const dirStub = { store: { subscribe(fn) { return () => {}; }, getSnapshot() { return { current: null, pending: null }; } } };
 plugin.apply({ slots: { inject(name, cb) { return cb(); }, register(opts, Component) { reg = { opts, Component }; return () => {}; } }, modelDirectories: { directoryFor() { return dirStub; } } });
@@ -107,4 +108,4 @@ assert.equal(face.hooks.model, dirStub.store);
 assert.equal(typeof face.execute, 'function');
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.3.2 tests passed');
+console.log('cost-steward v0.3.3 tests passed');
