@@ -150,4 +150,47 @@ export function apply(ctx, rawConfig = {}) {
       // existing model selection untouched and let the normal path continue.
     }
   });
+
+  // The client toggle invokes this through ctx.remote.commands.execute; no
+  // chat message or extra model turn is created. The state both changes the
+  // model selection and the session's manual/automatic lock.
+  ctx.inject(['commands'], (commandCtx) => {
+    commandCtx.commands.register({
+      name: 'cost-steward',
+      description: '省流管家：开启或关闭自动选档（on / off）',
+      input: { hint: 'on | off' },
+      handler: (invocation) => {
+        try {
+          const agent = invocation?.agent;
+          const action = String(invocation?.rawInput ?? '').trim().toLowerCase();
+          if (action !== 'on' && action !== 'off') return { kind: 'error', text: '用法：/cost-steward on 或 /cost-steward off' };
+          const current = agent?.model?.current?.();
+          if (!agent?.session?.id || !current) return { kind: 'error', text: '当前没有可用的模型选择' };
+          if (current.provider !== cfg.provider || current.model !== cfg.model) return { kind: 'error', text: '自动选档只适用于配置的 DeepSeek 路由' };
+          const sid = String(agent.session.id);
+          let st = state.sessions[sid];
+          if (!st) st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
+          if (action === 'on') {
+            agent.model.select({ provider: current.provider, model: current.model });
+            st.locked = false;
+            st.lastAutoEffort = null;
+            st.updatedAt = Date.now();
+            audit({ sessionId: sid, event: 'toggle-on' });
+            save();
+            return { kind: 'success', text: '已开启自动选档；下一条用户消息由省流管家选择推理强度。' };
+          }
+          const fallback = cfg.defaultEffort === 'max' ? 'low' : cfg.defaultEffort;
+          agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: fallback });
+          st.locked = true;
+          st.lastAutoEffort = null;
+          st.updatedAt = Date.now();
+          audit({ sessionId: sid, event: 'toggle-off', target: fallback });
+          save();
+          return { kind: 'success', text: '已关闭自动选档，推理强度恢复为 ' + fallback + '。' };
+        } catch (error) {
+          return { kind: 'error', text: String(error?.message ?? error) };
+        }
+      },
+    });
+  });
 }

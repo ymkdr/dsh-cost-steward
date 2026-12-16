@@ -54,7 +54,7 @@ window.__ModuleLoader__.load({
     }
 
     function AutoEffortOption(props) {
-      const { locked, reportFailure, directory, useModel, sessionId } = props;
+      const { locked, reportFailure, directory, useModel, sessionId, execute } = props;
       const current = useModel(snapshot => snapshot.current);
       const disabled = locked === true || directory == null || !current;
       const [busy, setBusy] = React.useState(false);
@@ -66,17 +66,17 @@ window.__ModuleLoader__.load({
       const activate = async () => {
         if (busy || disabled) return;
         setBusy(true);
+        const want = !autoOn;
         try {
-          // Omit reasoningEffort: DSH treats this as Auto. The Host plugin
-          // sees the omission on the next user message and re-enables its
-          // task-based effort selection for this session.
-          const result = await directory.select({ provider: current.provider, model: current.model });
-          if (result === undefined) return;
-          if (result.ok) {
-            setAuto(sessionId, true);
-            return; // keep the menu open so the enabled state is visible
-          }
-          reportFailure(result.error.code + ': ' + result.error.message);
+          // Host command changes both the model selection and the persisted
+          // lock. On -> Auto (omitted effort); Off -> default effort + manual lock.
+          const answered = await execute('/cost-steward ' + (want ? 'on' : 'off'));
+          if (answered === undefined || answered.ok !== true) throw new Error(answered?.error?.message ?? 'command failed');
+          if (answered.value === undefined) throw new Error('cost-steward command not found');
+          const result = answered.value.result ?? answered.value;
+          if (result.kind === 'error') throw new Error(result.text || 'cost-steward command failed');
+          setAuto(sessionId, want);
+          // Keep the menu open so the changed state is visible immediately.
         } catch (error) {
           reportFailure(String(error?.message ?? error));
         } finally {
@@ -111,7 +111,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'modelDirectories'],
+      inject: ['slots', 'modelDirectories', 'remote'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
           name: 'conversation.input.model.options',
@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
           inject: (sessionId) => {
             const directory = ctx.modelDirectories.directoryFor(sessionId);
             watchDirectory(sessionId, directory);
-            return { sessionId, directory, hooks: { model: directory.store } };
+            return { sessionId, directory, execute: (line) => ctx.remote.commands.execute(sessionId, line, []), hooks: { model: directory.store } };
           },
         }, AutoEffortOption));
       },

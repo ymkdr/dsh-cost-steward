@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2 — 2026-12-16
+
+- Toggle the Auto action off by clicking it again: the check mark disappears and the manual default effort is restored.
+- Add the local Host command `/cost-steward on|off`; it sets both the model selection and the manual lock, so toggle-off works even when the default equals the last auto effort.
+- Make toggling fully deterministic without requiring a different effort to be selected first.
+
 ## 0.3.1 — 2026-12-16
 
 - Show explicit Auto state in the model menu: `✓ 自动选档 · 已启用` versus `未启用`.

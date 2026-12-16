@@ -8,15 +8,15 @@ const dirs = [];
 function setup(current, options = {}) {
   const dir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'cost-steward-test-'));
   if (!options.stateDir) dirs.push(dir);
-  const handlers = {}; const sections = []; const selects = []; let effort = current;
-  const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; } };
+  const handlers = {}; const sections = []; const selects = []; let effort = current; let command;
+  const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; }, inject: (names, cb) => { cb({ commands: { register: def => { command = def; return () => {}; } } }); } };
   apply(ctx, { stateDir: dir });
   const sessionId = options.sessionId ?? 'test-session';
   const provider = options.provider ?? 'deepseek-account'; const model = options.model ?? 'deepseek-flash';
   const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } } };
   let n = 0;
   const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
-  return { sections, selects, send, dir, setEffort: v => { effort = v; }, getEffort: () => effort };
+  return { sections, selects, send, dir, command, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
 }
 
 // 1. Auto effort: low by default, high for hard tasks, never off/max.
@@ -72,7 +72,23 @@ const a = setup(undefined);
 a.send('普通消息');
 assert.equal(a.selects.at(-1).reasoningEffort, 'low');
 
-// 7. The client module registers the Auto action in the official model-menu options slot.
+// 7. Toggle off must lock the manual default even when it equals the last auto value.
+const sw = setup('low');
+sw.send('请严格证明这个定理');
+assert.equal(sw.getEffort(), 'high');
+assert.equal(sw.command.name, 'cost-steward');
+assert.equal(sw.invoke('off').kind, 'success');
+assert.equal(sw.getEffort(), 'low');
+const beforeLockedSend = sw.selects.length;
+sw.send('请严格证明这个定理');
+assert.equal(sw.selects.length, beforeLockedSend, 'after toggle off the default is a manual lock');
+assert.equal(sw.getEffort(), 'low');
+assert.equal(sw.invoke('on').kind, 'success');
+assert.equal(sw.getEffort(), undefined);
+sw.send('请严格证明这个定理');
+assert.equal(sw.getEffort(), 'high');
+
+// 8. The client module registers the Auto action in the official model-menu options slot.
 const loaded = [];
 globalThis.window = { __ModuleLoader__: { load(def) { loaded.push(def); } } };
 await import('./client.js');
@@ -88,6 +104,7 @@ assert.equal(reg.opts.id, 'cost-steward-auto');
 const face = reg.opts.inject('session-x');
 assert.equal(face.directory, dirStub);
 assert.equal(face.hooks.model, dirStub.store);
+assert.equal(typeof face.execute, 'function');
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.3.1 tests passed');
+console.log('cost-steward v0.3.2 tests passed');
