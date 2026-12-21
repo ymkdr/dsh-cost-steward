@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+- Select low, medium, high or xhigh from the actual model metadata, including relay routes.
+- Respect manual overrides and route changes. Escalate repeated failures without downgrading an existing higher tier.
+
 ## 0.4.0 — 2026-12-16
 
 - Add runtime escalation signals: two distinct failed tool results in a user turn escalate an unlocked session to high.

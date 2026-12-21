@@ -10,6 +10,10 @@ function setup(current, options = {}) {
   if (!options.stateDir) dirs.push(dir);
   const handlers = {}; const sections = []; const selects = []; let effort = current; let command;
   const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; }, inject: (names, cb) => { cb({ commands: { register: def => { command = def; return () => {}; } } }); } };
+  ctx.llm = { async resolveModelInfo(provider, model) {
+    const ids = options.levels ?? (provider === 'deepseek-account' ? ['low', 'high'] : []);
+    return { provider, id: model, reasoning: { efforts: ids.map(id => ({ id })) } };
+  } };
   apply(ctx, { stateDir: dir });
   const sessionId = options.sessionId ?? 'test-session';
   const provider = options.provider ?? 'deepseek-account'; const model = options.model ?? 'deepseek-flash';
@@ -21,43 +25,43 @@ function setup(current, options = {}) {
 
 // 1. Auto effort: low by default, high for hard tasks, never off/max.
 const t = setup('low');
-t.send('翻译这段话');
+await t.send('翻译这段话');
 assert.equal(t.selects.length, 0, 'low default is already active');
-t.send('请严格证明这个定理');
+await t.send('请严格证明这个定理');
 assert.equal(t.selects.at(-1).reasoningEffort, 'high');
-t.send('翻译这段话');
+await t.send('翻译这段话');
 assert.equal(t.selects.at(-1).reasoningEffort, 'low', 'simple tasks now fall to low, not off');
-t.send('还是不对，再检查一下');
+await t.send('还是不对，再检查一下');
 assert.equal(t.selects.at(-1).reasoningEffort, 'high');
-t.send('', [{type:'image'}]);
+await t.send('', [{type:'image'}]);
 assert.equal(t.selects.at(-1).reasoningEffort, 'low');
 assert.ok(!t.selects.some(s => s.reasoningEffort === 'off' || s.reasoningEffort === 'max'));
 assert.ok(t.sections.some(s => s.order === 9500 && s.text.includes('普通文字问题')));
 
 // 2. A manual UI selection locks the session; an explicit phrase unlocks it.
 const m = setup('low');
-m.send('翻译这段话'); // state now says the plugin chose low
+await m.send('翻译这段话'); // state now says the plugin chose low
 m.setEffort('high'); // simulate user choosing high in the UI
-m.send('今天天气怎么样');
+await m.send('今天天气怎么样');
 assert.equal(m.selects.length, 0, 'the plugin must not overwrite the manual selection');
 assert.equal(m.getEffort(), 'high');
-m.send('请严格证明这个定理');
+await m.send('请严格证明这个定理');
 assert.equal(m.selects.length, 0, 'a locked session stays locked');
-m.send('恢复自动选档');
+await m.send('恢复自动选档');
 assert.equal(m.selects.at(-1).reasoningEffort, 'low', 'unlock command restores auto');
-m.send('请严格证明这个定理');
+await m.send('请严格证明这个定理');
 assert.equal(m.selects.at(-1).reasoningEffort, 'high');
 
 // 3. An explicit non-default initial effort is treated as a manual lock.
 const i = setup('high');
-i.send('帮我写一份总结');
+await i.send('帮我写一份总结');
 assert.equal(i.selects.length, 0);
-i.send('请严格证明这个定理');
+await i.send('请严格证明这个定理');
 assert.equal(i.selects.length, 0);
 
 // 4. Other providers are untouched.
 const o = setup('low', { provider: 'other', model: 'x' });
-o.send('请严格证明这个定理');
+await o.send('请严格证明这个定理');
 assert.equal(o.selects.length, 0);
 
 // 5. State and audit files were actually written.
@@ -69,28 +73,28 @@ mkdirSync(join(t.dir, 'nested'), {recursive:true});
 
 // 6. An omitted effort (DSH Auto) re-enables task-based selection.
 const a = setup(undefined);
-a.send('普通消息');
+await a.send('普通消息');
 assert.equal(a.selects.at(-1).reasoningEffort, 'low');
 
 // 7. Toggle off must lock the manual default even when it equals the last auto value.
 const sw = setup('low');
-sw.send('请严格证明这个定理');
+await sw.send('请严格证明这个定理');
 assert.equal(sw.getEffort(), 'high');
 assert.equal(sw.command.name, 'cost-steward');
-assert.equal(sw.invoke('off').kind, 'success');
+assert.equal((await sw.invoke('off')).kind, 'success');
 assert.equal(sw.getEffort(), 'low');
 const beforeLockedSend = sw.selects.length;
-sw.send('请严格证明这个定理');
+await sw.send('请严格证明这个定理');
 assert.equal(sw.selects.length, beforeLockedSend, 'after toggle off the default is a manual lock');
 assert.equal(sw.getEffort(), 'low');
-assert.equal(sw.invoke('on').kind, 'success');
+assert.equal((await sw.invoke('on')).kind, 'success');
 assert.equal(sw.getEffort(), undefined);
-sw.send('请严格证明这个定理');
+await sw.send('请严格证明这个定理');
 assert.equal(sw.getEffort(), 'high');
 
 // 8. Runtime signals: two distinct failed tool calls escalate an auto session to high.
 const rf = setup('low');
-rf.send('继续做下一个 CU');
+await rf.send('继续做下一个 CU');
 const fail = (c, id) => c.handlers['tools/result']({ agent: c.agent, rootCallId: id, callId: id, name: 'run_code' }, { isError: true });
 fail(rf, 'call-1');
 assert.equal(rf.getEffort(), 'low', 'one failed tool call is not enough');
@@ -98,18 +102,18 @@ fail(rf, 'call-1');
 assert.equal(rf.getEffort(), 'low', 'the same root failure does not count twice');
 fail(rf, 'call-2');
 assert.equal(rf.getEffort(), 'high', 'two distinct failures escalate to high');
-rf.send('继续下一步');
+await rf.send('继续下一步');
 assert.equal(rf.getEffort(), 'low', 'the next user message resets to normal classification');
 
 // 9. A long auto turn escalates after 16 steps; next user message resets.
 const rs = setup('low');
-rs.send('继续做');
+await rs.send('继续做');
 const next = async () => ({ kind: 'enter', messages: [] });
 await rs.handlers['agent/pre-step']({ agent: rs.agent, step: 15 }, next);
 assert.equal(rs.getEffort(), 'low');
 await rs.handlers['agent/pre-step']({ agent: rs.agent, step: 16 }, next);
 assert.equal(rs.getEffort(), 'high');
-rs.send('继续做');
+await rs.send('继续做');
 assert.equal(rs.getEffort(), 'low');
 
 // 10. The client module registers the Auto action in the official model-menu options slot.
@@ -131,5 +135,50 @@ assert.equal(face.directory, dirStub);
 assert.equal(face.hooks.model, dirStub.store);
 assert.equal(typeof face.execute, 'function');
 
+// Dynamic catalogs: no real network, credentials or paid completions.
+const four = ['low', 'medium', 'high', 'xhigh'];
+for (const provider of ['relay-a', 'relay-b']) {
+  const r = setup(undefined, { provider, levels: four });
+  for (const [text, expected] of [['你好', 'low'], ['整理文档', 'medium'], ['排查根因', 'high'], ['架构设计', 'xhigh']]) {
+    await r.send(text);
+    assert.equal(r.getEffort(), expected);
+    assert.equal(r.selects.at(-1).provider, provider);
+  }
+  await r.handlers['agent/pre-step']({ agent: r.agent, step: 18 }, next);
+  assert.equal(r.getEffort(), 'xhigh', 'long turns cannot downgrade');
+  await r.send('你好');
+  for (let i = 0; i < 4; i++) fail(r, 'failure-' + i);
+  assert.equal(r.getEffort(), 'xhigh');
+  r.setEffort('medium');
+  await r.handlers['agent/pre-step']({ agent: r.agent, step: 20 }, next);
+  await r.send('疑难 bug');
+  assert.equal(r.getEffort(), 'medium', 'manual selection wins');
+  await r.invoke('on');
+  await r.send('架构设计');
+  assert.equal(r.getEffort(), 'xhigh');
+  await r.invoke('off');
+  await r.send('排查根因');
+  assert.equal(r.getEffort(), 'low');
+}
+const limited = setup(undefined, { levels: ['medium', 'high'] });
+await limited.send('你好');
+assert.equal(limited.getEffort(), 'medium');
+await limited.send('架构设计');
+assert.equal(limited.getEffort(), 'high');
+const none = setup(undefined, { levels: ['off', 'max'] });
+await none.send('证明');
+assert.equal(none.selects.length, 0);
+assert.equal((await none.invoke('on')).kind, 'error');
+const race = setup(undefined, { levels: four });
+const late = race.send('架构设计');
+race.setEffort('low');
+await late;
+assert.equal(race.selects.length, 0);
+const switched = setup(undefined, { levels: four });
+await switched.send('你好');
+switched.agent.model.current = () => ({ provider: 'another', model: 'b' });
+await switched.send('排查根因');
+assert.equal(switched.selects.at(-1).provider, 'another');
+
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.4.0 tests passed');
+console.log('cost-steward v0.5.0 tests passed');

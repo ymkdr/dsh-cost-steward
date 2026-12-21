@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-export const inject = ['systemPrompt'];
+export const inject = ['systemPrompt', 'llm'];
 
 const POLICY = [
   '## 省流管家规则',
@@ -30,11 +30,27 @@ const RETRY_HINT = /还是(不对|不行|错)|结果不对|没解决|重做|重�
 const UNLOCK_TEXT = /恢复自动选档|解锁自动选档|解锁推理(强度|档位)|cost-steward\s+auto/i;
 const LOCK_TEXT = /锁定(当前)?(推理强度|推理档位|档位)|固定(推理强度|推理档位)|cost-steward\s+lock/i;
 
+const ORDER = ['low', 'medium', 'high', 'xhigh'];
+const EXTREME = /架构设计|设计.{0,8}架构|疑难.{0,8}(bug|故障)|多次失败|反复失败|system design|distributed architecture/i;
+const ROUTINE = /修改|编写|实现|整理|写代码|写.{0,8}脚本|计算|修复|添加功能|implement|edit code|write a script/i;
+
+function fit(levels, desired) {
+  // Prefer the nearest cheaper tier, never opt into off or max.
+  const rank = ORDER.indexOf(desired);
+  return levels.filter(id => ORDER.indexOf(id) <= rank).at(-1) ?? levels[0];
+}
+
+function sameSelection(a, b) {
+  return a?.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort;
+}
+
 function classify(text, defaultEffort) {
   const s = (text || '').trim();
+  if (EXTREME.test(s)) return { effort: 'xhigh', reason: 'extreme' };
   if (RETRY_HINT.test(s)) return { effort: 'high', reason: 'retry' };
   if (HARD_TASK.test(s)) return { effort: 'high', reason: 'hard' };
-  return { effort: defaultEffort === 'max' ? 'max' : 'low', reason: 'default' };
+  if (ROUTINE.test(s)) return { effort: 'medium', reason: 'routine' };
+  return { effort: defaultEffort === 'medium' ? 'medium' : 'low', reason: 'default' };
 }
 
 function loadState(file) {
@@ -73,28 +89,49 @@ export function apply(ctx, rawConfig = {}) {
   const failureThreshold = Number(cfg.failureThreshold) > 0 ? Number(cfg.failureThreshold) : Infinity;
   const stepThreshold = Number(cfg.stepThreshold) > 0 ? Number(cfg.stepThreshold) : Infinity;
 
+  const legacy = c => c.provider === cfg.provider && c.model === cfg.model;
+  const active = new WeakMap();
+  const pending = new WeakMap();
+  async function tiers(c) {
+    const info = await ctx.llm.resolveModelInfo(c.provider, c.model, AbortSignal.timeout(3000));
+    const ids = info.reasoning?.efforts.map(e => e.id) ?? [];
+    return ORDER.filter(id => ids.includes(id));
+  }
+
+  function session(sid, current) {
+    const route = JSON.stringify([current.provider, current.model]);
+    let st = state.sessions[sid];
+    if (!st || (st.route ? st.route !== route : !legacy(current))) {
+      st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
+    }
+    st.route = route;
+    return st;
+  }
+
   // Runtime signals: a failed tool call is a cheap, local sign that the task
   // is not simple. Only escalate in automatic (unlocked) mode; high lasts for
   // the current turn and the next user message starts from classification again.
-  const escalateToHigh = (agent, st, sid, reason, extra = {}) => {
+  const escalate = (agent, st, sid, reason, extra = {}) => {
     const current = agent?.model?.current?.();
-    if (!current || current.provider !== cfg.provider || current.model !== cfg.model) return false;
-    if (st.locked || current.reasoningEffort === 'high') return false;
+    const turn = active.get(agent);
+    if (!turn || turn.st !== st || st.locked || !sameSelection(current, turn.selection)) return false;
+    const desired = extra.failures >= 2 * failureThreshold ? 'xhigh' : 'high';
+    const target = fit(turn.levels, desired);
+    if (ORDER.indexOf(target) <= ORDER.indexOf(current.reasoningEffort)) return false;
     try {
-      agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: 'high' });
+      agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: target });
     } catch { return false; }
-    st.lastAutoEffort = 'high';
+    turn.selection = { ...current, reasoningEffort: target };
+    st.lastAutoEffort = target;
     st.updatedAt = Date.now();
-    audit({ sessionId: sid, event: 'auto-escalate', reason, from: current.reasoningEffort ?? null, target: 'high', ...extra });
+    audit({ sessionId: sid, event: 'auto-escalate', reason, from: current.reasoningEffort ?? null, target, ...extra });
     save();
     return true;
   };
 
-  const seen = new Map(); // agent -> last user message id we handled
-  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+  const seen = new WeakMap(); // agent -> last user message id we handled
+  async function handleMessage(agent, message) {
     try {
-      if (!agent || !message || message.source?.kind !== 'user') return;
-      if (seen.get(agent) === message.id) return;
       seen.set(agent, message.id);
       const content = Array.isArray(message.content) ? message.content : [];
       const text = content
@@ -102,15 +139,15 @@ export function apply(ctx, rawConfig = {}) {
         .map(block => block.text)
         .join('\n');
       const current = agent.model?.current?.();
-      if (!current || current.provider !== cfg.provider || current.model !== cfg.model) return;
-      if (current.reasoningEffort !== undefined && !['off', 'low', 'high', 'max'].includes(current.reasoningEffort)) return;
-
-      const sid = String(agent.session?.id ?? 'unknown');
-      let st = state.sessions[sid];
-      if (!st) st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
+      active.delete(agent);
+      if (!current) return;
+      const levels = await tiers(current);
+      if (!levels.length || seen.get(agent) !== message.id || !sameSelection(agent.model.current(), current)) return;
+      const sid = String(agent.session.id);
+      const st = session(sid, current);
       const cur = current.reasoningEffort ?? null;
       st.failedRoots = []; // each user message starts a new failure window
-      const base = { sessionId: sid, messageId: message.id, from: cur };
+      const base = { provider: current.provider, model: current.model, sessionId: sid, messageId: message.id, from: cur };
 
       // Omitted effort is DSH's Auto: let automatic selection take over again.
       if (cur === null) {
@@ -141,7 +178,7 @@ export function apply(ctx, rawConfig = {}) {
         save();
         return;
       }
-      if (!st.locked && !st.lastAutoEffort && cur && cur !== cfg.defaultEffort) {
+      if (!st.locked && !st.lastAutoEffort && cur && (!legacy(current) || cur !== cfg.defaultEffort)) {
         st.locked = true;
         st.updatedAt = Date.now();
         audit({ ...base, event: 'manual-initial', note: 'session starts with a non-default effort; locked' });
@@ -154,8 +191,7 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       const picked = classify(text, cfg.defaultEffort);
-      const effort = picked.effort;
-      if (!['low', 'high', 'max'].includes(effort)) return;
+      const effort = fit(levels, picked.effort);
       if (cur !== effort) {
         try {
           agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: effort });
@@ -164,6 +200,7 @@ export function apply(ctx, rawConfig = {}) {
           return;
         }
       }
+      active.set(agent, { st, levels, selection: { ...current, reasoningEffort: effort } });
       st.lastAutoEffort = effort;
       st.updatedAt = Date.now();
       audit({ ...base, event: 'auto', target: effort, reason: picked.reason, changed: cur !== effort });
@@ -172,6 +209,13 @@ export function apply(ctx, rawConfig = {}) {
       // A selection problem must never break the user's turn. Leave the
       // existing model selection untouched and let the normal path continue.
     }
+  }
+
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    if (!agent || message?.source?.kind !== 'user' || seen.get(agent) === message.id) return;
+    const job = handleMessage(agent, message);
+    pending.set(agent, job);
+    return job;
   });
 
   ctx.on('tools/result', (exec, result) => {
@@ -181,7 +225,7 @@ export function apply(ctx, rawConfig = {}) {
       const sid = String(agent?.session?.id ?? '');
       if (!sid) return;
       const st = state.sessions[sid];
-      if (!st || st.locked) return;
+      if (!st || st.locked || active.get(agent)?.st !== st) return;
       const rid = String(exec.rootCallId ?? exec.callId ?? '');
       if (!rid) return;
       if (!Array.isArray(st.failedRoots)) st.failedRoots = [];
@@ -190,7 +234,7 @@ export function apply(ctx, rawConfig = {}) {
       if (st.failedRoots.length > 32) st.failedRoots.shift();
       audit({ sessionId: sid, event: 'tool-failure', callId: rid, tool: exec.name ?? 'unknown', failedRoots: st.failedRoots.length });
       if (st.failedRoots.length >= failureThreshold) {
-        escalateToHigh(agent, st, sid, 'tool-failures', { failures: st.failedRoots.length });
+        escalate(agent, st, sid, 'tool-failures', { failures: st.failedRoots.length });
       } else {
         save();
       }
@@ -199,11 +243,12 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
+      await pending.get(payload?.agent);
       if (Number(payload?.step) >= stepThreshold) {
         const agent = payload?.agent;
         const sid = String(agent?.session?.id ?? '');
         const st = state.sessions[sid];
-        if (st && !st.locked) escalateToHigh(agent, st, sid, 'long-turn', { step: payload.step });
+        if (st && !st.locked) escalate(agent, st, sid, 'long-turn', { step: payload.step });
       }
     } catch { /* selection is optional */ }
     return next();
@@ -217,17 +262,18 @@ export function apply(ctx, rawConfig = {}) {
       name: 'cost-steward',
       description: '省流管家：开启或关闭自动选档（on / off）',
       input: { hint: 'on | off' },
-      handler: (invocation) => {
+      handler: async (invocation) => {
         try {
           const agent = invocation?.agent;
           const action = String(invocation?.rawInput ?? '').trim().toLowerCase();
           if (action !== 'on' && action !== 'off') return { kind: 'error', text: '用法：/cost-steward on 或 /cost-steward off' };
           const current = agent?.model?.current?.();
           if (!agent?.session?.id || !current) return { kind: 'error', text: '当前没有可用的模型选择' };
-          if (current.provider !== cfg.provider || current.model !== cfg.model) return { kind: 'error', text: '自动选档只适用于配置的 DeepSeek 路由' };
+          const levels = await tiers(current);
+          if (!levels.length || !sameSelection(agent.model.current(), current)) return { kind: 'error', text: '模型已切换或没有可用的推理档位' };
+          active.delete(agent);
           const sid = String(agent.session.id);
-          let st = state.sessions[sid];
-          if (!st) st = state.sessions[sid] = { locked: false, lastAutoEffort: null, updatedAt: Date.now() };
+          const st = session(sid, current);
           if (action === 'on') {
             agent.model.select({ provider: current.provider, model: current.model });
             st.locked = false;
@@ -237,7 +283,7 @@ export function apply(ctx, rawConfig = {}) {
             save();
             return { kind: 'success', text: '已开启自动选档；下一条用户消息由省流管家选择推理强度。' };
           }
-          const fallback = cfg.defaultEffort === 'max' ? 'low' : cfg.defaultEffort;
+          const fallback = fit(levels, cfg.defaultEffort);
           agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: fallback });
           st.locked = true;
           st.lastAutoEffort = null;
