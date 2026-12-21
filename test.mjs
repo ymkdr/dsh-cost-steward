@@ -10,17 +10,19 @@ function setup(current, options = {}) {
   if (!options.stateDir) dirs.push(dir);
   const handlers = {}; const sections = []; const selects = []; let effort = current; let command;
   const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; }, inject: (names, cb) => { cb({ commands: { register: def => { command = def; return () => {}; } } }); } };
+  let llmCalls = 0;
   ctx.llm = { async resolveModelInfo(provider, model) {
+    llmCalls++;
     const ids = options.levels ?? (provider === 'deepseek-account' ? ['low', 'high'] : []);
     return { provider, id: model, reasoning: { efforts: ids.map(id => ({ id })) } };
   } };
-  apply(ctx, { stateDir: dir });
+  apply(ctx, { ...(options.config ?? {}), stateDir: dir });
   const sessionId = options.sessionId ?? 'test-session';
   const provider = options.provider ?? 'deepseek-account'; const model = options.model ?? 'deepseek-flash';
   const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } } };
   let n = 0;
   const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
-  return { sections, selects, send, dir, command, handlers, agent, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
+  return { sections, selects, send, dir, command, handlers, agent, getLlmCalls: () => llmCalls, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
 }
 
 // 1. Auto effort: low by default, high for hard tasks, never off/max.
@@ -139,27 +141,42 @@ assert.equal(typeof face.execute, 'function');
 const four = ['low', 'medium', 'high', 'xhigh'];
 for (const provider of ['relay-a', 'relay-b']) {
   const r = setup(undefined, { provider, levels: four });
-  for (const [text, expected] of [['你好', 'low'], ['整理文档', 'medium'], ['排查根因', 'high'], ['架构设计', 'xhigh']]) {
+  for (const [text, expected] of [['你好', 'low'], ['整理文档', 'medium'], ['排查根因', 'high'], ['架构设计', 'high']]) {
     await r.send(text);
     assert.equal(r.getEffort(), expected);
     assert.equal(r.selects.at(-1).provider, provider);
   }
   await r.handlers['agent/pre-step']({ agent: r.agent, step: 18 }, next);
-  assert.equal(r.getEffort(), 'xhigh', 'long turns cannot downgrade');
+  assert.equal(r.getEffort(), 'high', 'long turns cannot downgrade; default cap is high');
   await r.send('你好');
   for (let i = 0; i < 4; i++) fail(r, 'failure-' + i);
-  assert.equal(r.getEffort(), 'xhigh');
+  assert.equal(r.getEffort(), 'high', 'default maxAutoEffort caps auto escalation at high');
   r.setEffort('medium');
   await r.handlers['agent/pre-step']({ agent: r.agent, step: 20 }, next);
   await r.send('疑难 bug');
   assert.equal(r.getEffort(), 'medium', 'manual selection wins');
   await r.invoke('on');
   await r.send('架构设计');
-  assert.equal(r.getEffort(), 'xhigh');
+  assert.equal(r.getEffort(), 'high', 'default cap also limits keyword classification');
   await r.invoke('off');
   await r.send('排查根因');
   assert.equal(r.getEffort(), 'low');
 }
+const opt = setup(undefined, { provider: 'relay-x', levels: four, config: { maxAutoEffort: 'xhigh' } });
+await opt.send('架构设计');
+assert.equal(opt.getEffort(), 'xhigh', 'xhigh is opt-in via maxAutoEffort');
+const capped = setup(undefined, { levels: four, config: { maxAutoEffort: 'low' } });
+await capped.send('排查根因');
+assert.equal(capped.getEffort(), 'low', 'maxAutoEffort can cap to low');
+const def = setup(undefined, { levels: ['low', 'high'], config: { defaultEffort: 'high' } });
+await def.send('你好');
+assert.equal(def.getEffort(), 'high', 'defaultEffort can be high');
+const cached = setup('low');
+await cached.send('你好');
+const callsAfterFirst = cached.getLlmCalls();
+await cached.send('再试一句');
+assert.equal(cached.getLlmCalls(), callsAfterFirst, 'model capability lookup is cached');
+
 const limited = setup(undefined, { levels: ['medium', 'high'] });
 await limited.send('你好');
 assert.equal(limited.getEffort(), 'medium');
@@ -181,4 +198,4 @@ await switched.send('排查根因');
 assert.equal(switched.selects.at(-1).provider, 'another');
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.5.0 tests passed');
+console.log('cost-steward v0.5.1 tests passed');

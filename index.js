@@ -21,6 +21,7 @@ const DEFAULTS = {
   provider: 'deepseek-account',
   model: 'deepseek-flash',
   defaultEffort: 'low',
+  maxAutoEffort: 'high',
   failureThreshold: 2,
   stepThreshold: 16,
 };
@@ -50,7 +51,7 @@ function classify(text, defaultEffort) {
   if (RETRY_HINT.test(s)) return { effort: 'high', reason: 'retry' };
   if (HARD_TASK.test(s)) return { effort: 'high', reason: 'hard' };
   if (ROUTINE.test(s)) return { effort: 'medium', reason: 'routine' };
-  return { effort: defaultEffort === 'medium' ? 'medium' : 'low', reason: 'default' };
+  return { effort: defaultEffort, reason: 'default' };
 }
 
 function loadState(file) {
@@ -88,14 +89,24 @@ export function apply(ctx, rawConfig = {}) {
 
   const failureThreshold = Number(cfg.failureThreshold) > 0 ? Number(cfg.failureThreshold) : Infinity;
   const stepThreshold = Number(cfg.stepThreshold) > 0 ? Number(cfg.stepThreshold) : Infinity;
+  const autoCap = ['low', 'medium', 'high', 'xhigh'].includes(cfg.maxAutoEffort) ? cfg.maxAutoEffort : 'high';
+  const autoCapIndex = ORDER.indexOf(autoCap);
 
   const legacy = c => c.provider === cfg.provider && c.model === cfg.model;
   const active = new WeakMap();
   const pending = new WeakMap();
+  const tierCache = new Map();
+  const TIER_CACHE_MS = 5 * 60 * 1000;
   async function tiers(c) {
+    const key = c.provider + '\0' + c.model;
+    const now = Date.now();
+    const cached = tierCache.get(key);
+    if (cached && cached.expires > now) return cached.levels;
     const info = await ctx.llm.resolveModelInfo(c.provider, c.model, AbortSignal.timeout(3000));
     const ids = info.reasoning?.efforts.map(e => e.id) ?? [];
-    return ORDER.filter(id => ids.includes(id));
+    const levels = ORDER.filter(id => ids.includes(id));
+    tierCache.set(key, { levels, expires: now + TIER_CACHE_MS });
+    return levels;
   }
 
   function session(sid, current) {
@@ -116,7 +127,8 @@ export function apply(ctx, rawConfig = {}) {
     const turn = active.get(agent);
     if (!turn || turn.st !== st || st.locked || !sameSelection(current, turn.selection)) return false;
     const desired = extra.failures >= 2 * failureThreshold ? 'xhigh' : 'high';
-    const target = fit(turn.levels, desired);
+    let target = fit(turn.levels, desired);
+    if (ORDER.indexOf(target) > autoCapIndex) target = fit(turn.levels, autoCap);
     if (ORDER.indexOf(target) <= ORDER.indexOf(current.reasoningEffort)) return false;
     try {
       agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: target });
@@ -190,8 +202,10 @@ export function apply(ctx, rawConfig = {}) {
         return;
       }
 
-      const picked = classify(text, cfg.defaultEffort);
-      const effort = fit(levels, picked.effort);
+      const availableDefault = fit(levels, cfg.defaultEffort);
+      const picked = classify(text, availableDefault);
+      let effort = fit(levels, picked.effort);
+      if (picked.reason !== 'default' && ORDER.indexOf(effort) > autoCapIndex) effort = fit(levels, autoCap);
       if (cur !== effort) {
         try {
           agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: effort });

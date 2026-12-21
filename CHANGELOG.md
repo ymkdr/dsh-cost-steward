@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 — 2026-12-21
+
+- Cap automatic selection at `high` by default; `xhigh` is opt-in via `maxAutoEffort` to keep cost growth in check.
+- Restore configurable `defaultEffort` handling through capability fallback (low..xhigh).
+- Cache per-route model capability lookups for 5 minutes instead of resolving every user message.
+- Update README: Host-only wording, cache note, real DeepSeek Flash tier behavior, max stays manual.
+
 ## 0.5.0 — 2026-12-21
 
 - Select low, medium, high or xhigh from the actual model metadata, including relay routes.
