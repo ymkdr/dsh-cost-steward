@@ -9,7 +9,8 @@ function setup(current, options = {}) {
   const dir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'cost-steward-test-'));
   if (!options.stateDir) dirs.push(dir);
   const handlers = {}; const sections = []; const selects = []; let effort = current; let command;
-  const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; }, inject: (names, cb) => { cb({ commands: { register: def => { command = def; return () => {}; } } }); } };
+  let guard = null; const injected = [];
+  const ctx = { systemPrompt: { section: s => sections.push(s) }, on: (n,h) => { handlers[n] = h; }, inject: (names, cb) => { cb({ commands: { register: def => { command = def; return () => {}; } }, tools: { guard: fn => { guard = fn; return () => {}; } }, effect: fn => fn() }); } };
   let llmCalls = 0;
   ctx.llm = { async resolveModelInfo(provider, model) {
     llmCalls++;
@@ -19,10 +20,10 @@ function setup(current, options = {}) {
   apply(ctx, { ...(options.config ?? {}), stateDir: dir });
   const sessionId = options.sessionId ?? 'test-session';
   const provider = options.provider ?? 'deepseek-account'; const model = options.model ?? 'deepseek-flash';
-  const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } } };
+  const agent = { session: { id: sessionId }, model: { current: () => ({ provider, model, reasoningEffort: effort }), select: s => { effort = s.reasoningEffort; selects.push(s); } }, inject: m => { injected.push(m); } };
   let n = 0;
   const send = (text, blocks) => handlers['agent/inbox/inserted']({agent, message:{id:'m'+(++n), source:{kind:'user'}, content: blocks ?? [{type:'text',text}]}});
-  return { sections, selects, send, dir, command, handlers, agent, getLlmCalls: () => llmCalls, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
+  return { sections, selects, send, dir, command, handlers, agent, injected, guard: () => guard, getLlmCalls: () => llmCalls, setEffort: v => { effort = v; }, getEffort: () => effort, invoke: rawInput => command.handler({ agent, rawInput }) };
 }
 
 // 1. Auto effort: low by default, high for hard tasks, never off/max.
@@ -137,6 +138,13 @@ assert.equal(face.directory, dirStub);
 assert.equal(face.hooks.model, dirStub.store);
 assert.equal(typeof face.execute, 'function');
 
+// Once the route capability is cached, the effort must change before the next step captures it.
+const warm = setup('low');
+await new Promise(resolve => setImmediate(resolve));
+const selecting = warm.send('请严格证明这个定理');
+assert.equal(warm.getEffort(), 'high', 'cached classification selects synchronously before step capture');
+await selecting;
+
 // Dynamic catalogs: no real network, credentials or paid completions.
 const four = ['low', 'medium', 'high', 'xhigh'];
 for (const provider of ['relay-a', 'relay-b']) {
@@ -197,5 +205,32 @@ switched.agent.model.current = () => ({ provider: 'another', model: 'b' });
 await switched.send('排查根因');
 assert.equal(switched.selects.at(-1).provider, 'another');
 
+// 10. Search loops are capped; infrastructure/user-question failures never escalate effort.
+const sf = setup('low', { config: { searchCallLimit: 2 } });
+await sf.send('解决这道题');
+const failTool = (name, rid) => sf.handlers['tools/result']({ agent: sf.agent, rootCallId: rid, callId: rid, name }, { isError: true });
+failTool('ask_user_question', 'ask-1');
+failTool('web_search', 'search-1');
+failTool('web_fetch', 'fetch-1');
+assert.equal(sf.getEffort(), 'low', 'ask timeouts and web failures are not task-complexity failures');
+assert.equal(sf.injected.length, 1, 'the second search call injects a stop reminder');
+assert.match(sf.injected[0].content[0].text, /停止/);
+assert.equal(typeof sf.guard()({ name: 'web_search', agent: sf.agent }), 'string', 'guard blocks further search after the limit');
+assert.equal(sf.guard()({ name: 'run_code', agent: sf.agent }), undefined, 'guard only targets search tools');
+failTool('run_code', 'code-1');
+assert.equal(sf.getEffort(), 'low');
+failTool('run_code', 'code-2');
+assert.equal(sf.getEffort(), 'high', 'real run_code failures still escalate');
+const sl = setup('low', { config: { searchCallLimit: 2 } });
+await sl.send('题目');
+const okSearch = (rid, name='web_search') => sl.handlers['tools/result']({ agent: sl.agent, rootCallId: rid, callId: rid, name }, { isError: false });
+okSearch('s-1'); okSearch('s-1');
+assert.equal(sl.injected.length, 0, 'the same root search is counted once');
+okSearch('s-2', 'web_fetch');
+assert.equal(sl.injected.length, 1);
+assert.equal(typeof sl.guard()({ name: 'web_fetch', agent: sl.agent }), 'string');
+await sl.send('新的问题');
+assert.equal(sl.guard()({ name: 'web_search', agent: sl.agent }), undefined, 'new user message resets the search budget');
+
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.5.1 tests passed');
+console.log('cost-steward v0.5.2 tests passed');

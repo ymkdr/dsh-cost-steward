@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 — 2026-12-22
+
+- Add a per-user-turn web search/fetch cap (default 8 distinct root calls): inject a stop reminder, then guard blocks further search until the next user message.
+- Do not count ask_user_question timeouts or web_search/web_fetch failures as task-complexity failures for auto escalation.
+- Default pasted exam/question sets to answer + brief explanation, without web searching for the original answers.
+- Select effort synchronously when the route capability is cached, and warm the configured route at startup; fixes the first step still using the previous effort.
+
 ## 0.5.1 — 2026-12-21
 
 - Cap automatic selection at `high` by default; `xhigh` is opt-in via `maxAutoEffort` to keep cost growth in check.

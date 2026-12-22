@@ -2,6 +2,7 @@
 // v0.2.0: no auto off (DSH hides it for DeepSeek Account), respects manual
 // effort changes as a per-session lock, and writes a local audit log.
 
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +14,7 @@ const POLICY = [
   '- 只有用户给了图片或附件却没说明想要什么输出，或只含糊说“把这份做成答案/写一份文档”而可能产出整份大文档时，才先调用 ask_user_question 确认深度（只要答案 / 答案+简要解析 / 完整解答+详细解析 / 完整解答+详细解析+Word 文档）。普通文字问题、概念解释、公式问答和简短翻译直接回答，不要为了短问题停一轮询问。',
   '- 用户已经明确说明输出形式和详细程度时照做，不要重复询问。用户跳过选项时，在聊天里给“答案 + 简要解析”，不要生成 Word，不要渲染页面。',
   '- 在保证答案质量的前提下避免重复劳动：不要重复读取同一文件或图片，不要重复渲染同一页，不要为已经足够好的答案反复自检。完成后立即给最终答复。',
+  '- 用户只粘贴整份试卷、多道考试题或题集而没说要什么形式时，直接按“答案 + 简要解析”在聊天里作答，不要为了找原题、标准答案或出处去搜索/抓取网页；询问超时或无人回答也按这个默认直接回答。',
 ].join('\n');
 
 const DEFAULTS = {
@@ -24,6 +26,7 @@ const DEFAULTS = {
   maxAutoEffort: 'high',
   failureThreshold: 2,
   stepThreshold: 16,
+  searchCallLimit: 8,
 };
 
 const HARD_TASK = /证明|推导|复杂度|性能分析|根因|排查|复现|调试|debug|架构|重构|设计方案|算法设计|深入分析/i;
@@ -34,6 +37,10 @@ const LOCK_TEXT = /锁定(当前)?(推理强度|推理档位|档位)|固定(推�
 const ORDER = ['low', 'medium', 'high', 'xhigh'];
 const EXTREME = /架构设计|设计.{0,8}架构|疑难.{0,8}(bug|故障)|多次失败|反复失败|system design|distributed architecture/i;
 const ROUTINE = /修改|编写|实现|整理|写代码|写.{0,8}脚本|计算|修复|添加功能|implement|edit code|write a script/i;
+
+const SEARCH_TOOLS = new Set(['web_search', 'web_fetch']);
+const IGNORED_FAILURE_TOOLS = new Set(['ask_user_question', 'web_search', 'web_fetch']);
+const SEARCH_STOP_TEXT = '省流管家：本回合的网页搜索/抓取已达上限。现在停止一切搜索和抓取，立即根据已有信息在聊天里给出答案和简要解析；不要再使用 web_search 或 web_fetch，也不要再找原题或出处。';
 
 function fit(levels, desired) {
   // Prefer the nearest cheaper tier, never opt into off or max.
@@ -89,6 +96,7 @@ export function apply(ctx, rawConfig = {}) {
 
   const failureThreshold = Number(cfg.failureThreshold) > 0 ? Number(cfg.failureThreshold) : Infinity;
   const stepThreshold = Number(cfg.stepThreshold) > 0 ? Number(cfg.stepThreshold) : Infinity;
+  const searchCallLimit = Number(cfg.searchCallLimit) > 0 ? Number(cfg.searchCallLimit) : Infinity;
   const autoCap = ['low', 'medium', 'high', 'xhigh'].includes(cfg.maxAutoEffort) ? cfg.maxAutoEffort : 'high';
   const autoCapIndex = ORDER.indexOf(autoCap);
 
@@ -97,17 +105,25 @@ export function apply(ctx, rawConfig = {}) {
   const pending = new WeakMap();
   const tierCache = new Map();
   const TIER_CACHE_MS = 5 * 60 * 1000;
+  function cachedTiers(c) {
+    const hit = tierCache.get(c.provider + '\0' + c.model);
+    return hit && hit.expires > Date.now() ? hit.levels : null;
+  }
   async function tiers(c) {
-    const key = c.provider + '\0' + c.model;
+    const hit = cachedTiers(c);
+    if (hit !== null) return hit;
     const now = Date.now();
-    const cached = tierCache.get(key);
-    if (cached && cached.expires > now) return cached.levels;
     const info = await ctx.llm.resolveModelInfo(c.provider, c.model, AbortSignal.timeout(3000));
     const ids = info.reasoning?.efforts.map(e => e.id) ?? [];
     const levels = ORDER.filter(id => ids.includes(id));
-    tierCache.set(key, { levels, expires: now + TIER_CACHE_MS });
+    tierCache.set(c.provider + '\0' + c.model, { levels, expires: now + TIER_CACHE_MS });
     return levels;
   }
+
+  // Warm the configured route at startup. A cached answer lets the inbox
+  // listener choose an effort synchronously, before the loop captures the
+  // step's model selection (pre-step fires after that capture).
+  void tiers({ provider: cfg.provider, model: cfg.model }).catch(() => {});
 
   function session(sid, current) {
     const route = JSON.stringify([current.provider, current.model]);
@@ -153,7 +169,8 @@ export function apply(ctx, rawConfig = {}) {
       const current = agent.model?.current?.();
       active.delete(agent);
       if (!current) return;
-      const levels = await tiers(current);
+      let levels = cachedTiers(current);
+      if (levels === null) levels = await tiers(current);
       if (!levels.length || seen.get(agent) !== message.id || !sameSelection(agent.model.current(), current)) return;
       const sid = String(agent.session.id);
       const st = session(sid, current);
@@ -227,6 +244,12 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     if (!agent || message?.source?.kind !== 'user' || seen.get(agent) === message.id) return;
+    const preSt = state.sessions[String(agent.session?.id ?? '')];
+    if (preSt) {
+      preSt.failedRoots = [];
+      preSt.searchRoots = [];
+      preSt.searchWarned = false;
+    }
     const job = handleMessage(agent, message);
     pending.set(agent, job);
     return job;
@@ -234,14 +257,44 @@ export function apply(ctx, rawConfig = {}) {
 
   ctx.on('tools/result', (exec, result) => {
     try {
-      if (!result?.isError) return;
       const agent = exec?.agent;
       const sid = String(agent?.session?.id ?? '');
       if (!sid) return;
       const st = state.sessions[sid];
-      if (!st || st.locked || active.get(agent)?.st !== st) return;
+      if (!st) return;
       const rid = String(exec.rootCallId ?? exec.callId ?? '');
       if (!rid) return;
+
+      // Count completed web search/fetch calls per user turn. This is a
+      // separate signal from task failure: at the limit we tell the model to
+      // stop searching and answer, and the matching tools.guard blocks more.
+      if (SEARCH_TOOLS.has(exec.name)) {
+        if (!Array.isArray(st.searchRoots)) st.searchRoots = [];
+        if (!st.searchRoots.includes(rid)) {
+          st.searchRoots.push(rid);
+          if (st.searchRoots.length > 64) st.searchRoots.shift();
+          if (st.searchRoots.length >= searchCallLimit && !st.searchWarned) {
+            st.searchWarned = true;
+            try {
+              agent.inject({
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: SEARCH_STOP_TEXT }],
+                source: { kind: 'cost-steward' },
+              });
+              audit({ sessionId: sid, event: 'search-limit-warn', calls: st.searchRoots.length });
+            } catch {
+              audit({ sessionId: sid, event: 'search-limit-warn-failed', calls: st.searchRoots.length });
+            }
+            save();
+          }
+        }
+        return;
+      }
+
+      if (!result?.isError) return;
+      if (IGNORED_FAILURE_TOOLS.has(exec.name)) return;
+      if (st.locked || active.get(agent)?.st !== st) return;
       if (!Array.isArray(st.failedRoots)) st.failedRoots = [];
       if (st.failedRoots.includes(rid)) return;
       st.failedRoots.push(rid);
@@ -266,6 +319,18 @@ export function apply(ctx, rawConfig = {}) {
       }
     } catch { /* selection is optional */ }
     return next();
+  });
+
+  // Hard stop for search loops: once the per-user-turn limit is reached the
+  // next web_search/web_fetch is denied. The limit resets on the next user message.
+  ctx.inject(['tools'], (toolCtx) => {
+    toolCtx.effect(() => toolCtx.tools.guard((exec) => {
+      if (!SEARCH_TOOLS.has(exec.name)) return undefined;
+      const sid = String(exec.agent?.session?.id ?? '');
+      const st = state.sessions[sid];
+      if (!st || !Array.isArray(st.searchRoots) || st.searchRoots.length < searchCallLimit) return undefined;
+      return '省流管家：本回合已调用网页搜索/抓取 ' + st.searchRoots.length + ' 次，达到上限。停止搜索，立即根据已有信息给出答案和简要解析。';
+    }));
   });
 
   // The client toggle invokes this through ctx.remote.commands.execute; no
