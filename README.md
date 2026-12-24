@@ -32,6 +32,14 @@ DSH 的模型选择菜单对 DeepSeek Account / DeepSeek API 刻意隐藏 `off`�
 
 状态按会话保存在 `~/.dsh/cost-steward/state.json`，每次决策写入 `~/.dsh/cost-steward/audit.jsonl`，方便核对插件到底做了什么。
 
+## 通过个人插件索引安装和更新（推荐）
+
+1. 在 DSH 的 **Plugins** 中启用 **Custom plugin indexes**。
+2. 打开 **Discover → Add index source**，填入 `https://ymkdr.github.io/dsh-plugin-index/index.json`。
+3. 在 Discover 中安装本插件。以后发布新版本时，Discover 会出现 **Update available / Update**；点击并确认即可。DSH 不会在后台静默升级。
+
+之前直接按 GitHub 地址安装的副本不会被识别为可更新，请先在 **Plugins → Installed** 里 Remove，再从 Discover 安装一次。下面的 GitHub 直接安装方式仍然可用，但以后仍要手动卸载重装。
+
 ## 安装
 
 在 DSH 的插件管理器中添加 `github:ymkdr/dsh-cost-steward`；或者使用 `plugin_manager` 的 `install_bundle`。
@@ -82,7 +90,8 @@ config:
 
 - 源码在 `D:\dsh-plugins\dsh-cost-steward`，远端是 GitHub `ymkdr/dsh-cost-steward`。
 - 每次发布：修改 `package.json` 的 `version` 与 `CHANGELOG.md`，提交；执行 `git tag vX.Y.Z` 后 `git push origin main --tags`，`release.yml` 会创建 GitHub Release。
-- DSH 不会因为 `git push` 自动重拉插件；更新后需在插件管理器中重新安装/更新 `github:ymkdr/dsh-cost-steward`。
+- 推送 `v*` tag 后，[个人插件索引](https://ymkdr.github.io/dsh-plugin-index/index.json) 的定时工作流会把新版本收入索引；通过 Discover 安装的用户随后会看到 Update。
+- DSH 不会因为一次 `git push` 就自动重拉插件；直装副本仍需手动卸载重装，索引安装副本则点 Update。
 - `.github/workflows/test.yml` 在每次 push 时运行 `node test.mjs`；本地也可直接运行。
 
 ## 注意
