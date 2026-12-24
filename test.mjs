@@ -233,4 +233,4 @@ await sl.send('新的问题');
 assert.equal(sl.guard()({ name: 'web_search', agent: sl.agent }), undefined, 'new user message resets the search budget');
 
 for (const d of dirs) rmSync(d, {recursive:true, force:true});
-console.log('cost-steward v0.5.2 tests passed');
+console.log('cost-steward v' + JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version + ' tests passed');

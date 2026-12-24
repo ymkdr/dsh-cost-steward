@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 — 2026-12-24
+
+- Declare `engines.dsh: ^0.3.0-rc.5` so a future DSH major release cannot load this checkout unreviewed.
+
 ## 0.5.2 — 2026-12-22
 
 - Add a per-user-turn web search/fetch cap (default 8 distinct root calls): inject a stop reminder, then guard blocks further search until the next user message.
