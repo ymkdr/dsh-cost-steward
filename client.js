@@ -54,8 +54,13 @@ window.__ModuleLoader__.load({
     }
 
     function AutoEffortOption(props) {
-      const { locked, reportFailure, directory, useModel, sessionId, execute } = props;
-      const current = useModel(snapshot => snapshot.current);
+      const { locked, reportFailure, directory, sessionId, execute } = props;
+      // DSH 0.4 removed the slot-provided useModel hook. Read the same model
+      // directory store directly so the option still follows route/effort changes.
+      const modelStore = directory && directory.store;
+      const subscribeModel = React.useCallback((listener) => modelStore ? modelStore.subscribe(listener) : () => {}, [modelStore]);
+      const readCurrent = React.useCallback(() => modelStore ? modelStore.getSnapshot()?.current ?? null : null, [modelStore]);
+      const current = React.useSyncExternalStore(subscribeModel, readCurrent, readCurrent);
       const disabled = locked === true || directory == null || !current;
       const [busy, setBusy] = React.useState(false);
       const [hover, setHover] = React.useState(false);
@@ -111,7 +116,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'modelDirectories', 'remote', 'remote.commands'],
+      inject: ['slots', 'modelDirectories', 'remote', 'remote:commands'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.model.options', () => ctx.slots.register({
           name: 'conversation.input.model.options',
@@ -120,7 +125,7 @@ window.__ModuleLoader__.load({
           inject: (sessionId) => {
             const directory = ctx.modelDirectories.directoryFor(sessionId);
             watchDirectory(sessionId, directory);
-            return { sessionId, directory, execute: (line) => ctx.remote.commands.execute(sessionId, line, []), hooks: { model: directory.store } };
+            return { sessionId, directory, execute: (line) => ctx.remote.commands.execute(sessionId, line, []) };
           },
         }, AutoEffortOption));
       },

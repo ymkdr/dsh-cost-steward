@@ -32,6 +32,8 @@ DSH 的模型选择菜单对 DeepSeek Account / DeepSeek API 刻意隐藏 `off`�
 
 状态按会话保存在 `~/.dsh/cost-steward/state.json`，每次决策写入 `~/.dsh/cost-steward/audit.jsonl`，方便核对插件到底做了什么。
 
+> `0.5.4` 适配 DSH `0.4.0-rc.1`：模型菜单中的“自动选档”继续可用；DSH 0.3 用户继续使用 `0.5.3`。
+
 ## 通过个人插件索引安装和更新（推荐）
 
 1. 在 DSH 的 **Plugins** 中启用 **Custom plugin indexes**。

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.4 — 2026-12-27
+
+- Update for DSH `0.4.0-rc.1`: read the current model from the model-directory store in the client (the 0.4 model-options slot no longer provides `useModel`), and use the `remote:commands` service key.
+- Declare `engines.dsh: ^0.4.0-rc.1`. DSH 0.3 users should stay on `0.5.3`.
+
 ## 0.5.3 — 2026-12-24
 
 - Declare `engines.dsh: ^0.3.0-rc.5` so a future DSH major release cannot load this checkout unreviewed.

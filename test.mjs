@@ -125,18 +125,31 @@ globalThis.window = { __ModuleLoader__: { load(def) { loaded.push(def); } } };
 await import('./client.js');
 assert.equal(loaded.length, 1);
 assert.equal(loaded[0].id, 'dsh-cost-steward');
-const fakeReact = { createElement() {}, useState() {} };
+const fakeReact = { createElement() {}, useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}]; }, useCallback(fn) { return fn; }, useSyncExternalStore(_subscribe, read) { return read(); }, useEffect() {} };
 const plugin = loaded[0].factory((name) => name === 'react' ? fakeReact : {});
-assert.ok(plugin.inject.includes('remote.commands'), 'remote.commands must be declared for ctx.remote.commands');
+assert.ok(plugin.inject.includes('remote:commands'), '0.4 associated remote command key must be declared');
+assert.ok(!plugin.inject.includes('remote.commands'), 'do not rely on the legacy dotted associated key');
 let reg;
+let commandCall;
 const dirStub = { store: { subscribe(fn) { return () => {}; }, getSnapshot() { return { current: null, pending: null }; } } };
-plugin.apply({ slots: { inject(name, cb) { return cb(); }, register(opts, Component) { reg = { opts, Component }; return () => {}; } }, modelDirectories: { directoryFor() { return dirStub; } } });
+plugin.apply({
+  slots: { inject(name, cb) { return cb(); }, register(opts, Component) { reg = { opts, Component }; return () => {}; } },
+  modelDirectories: { directoryFor() { return dirStub; } },
+  remote: { commands: { async execute(...args) { commandCall = args; return { ok: true, value: { result: { kind: 'success', text: 'ok' } } }; } } },
+});
 assert.equal(reg.opts.name, 'conversation.input.model.options');
 assert.equal(reg.opts.id, 'cost-steward-auto');
 const face = reg.opts.inject('session-x');
+assert.equal(face.sessionId, 'session-x');
 assert.equal(face.directory, dirStub);
-assert.equal(face.hooks.model, dirStub.store);
+assert.equal(face.hooks, undefined, 'the removed hooks.model handoff is not used on 0.4');
 assert.equal(typeof face.execute, 'function');
+await face.execute('/cost-steward on');
+assert.deepEqual(commandCall, ['session-x', '/cost-steward on', []]);
+assert.equal(typeof reg.Component, 'function');
+assert.doesNotThrow(() => reg.Component({ locked: false, reportFailure() {}, directory: dirStub, sessionId: 'session-x', execute: face.execute }), 'component renders with the 0.4 slot props without useModel/directory.execution');
+const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8');
+assert.ok(!/\buseModel\s*\(/.test(clientSource), 'DSH 0.4 no longer supplies a callable useModel to this slot');
 
 // Once the route capability is cached, the effort must change before the next step captures it.
 const warm = setup('low');

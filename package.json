@@ -1,6 +1,6 @@
 {
   "name": "dsh-cost-steward",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "repository": {
     "type": "git",
@@ -13,7 +13,7 @@
   "description": "Low-risk cost stewardship: choose reasoning effort from the user's task and ask for delivery depth before expensive work.",
   "type": "module",
   "engines": {
-    "dsh": "^0.3.0-rc.5"
+    "dsh": "^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",
